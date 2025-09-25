@@ -3,6 +3,7 @@
 #include <map> // used for hashmap to give certainty
 #include <vector> // used in hashmap
 #include <numeric> // used for summing a vector
+#include <chrono>
 
 // ROS 2
 #include "rclcpp/rclcpp.hpp"
@@ -22,7 +23,6 @@
 #include "opencv2/highgui.hpp"
 #include "opencv2/aruco.hpp"
 #include "opencv2/imgproc.hpp"
-#include "Eigen/Dense"
 #include "eigen3/Eigen/Dense"
 
 using namespace std;
@@ -45,8 +45,8 @@ float marker_size;
 image_geometry::PinholeCameraModel camera_model;
 Mat distortion_coefficients;
 Matx33d intrinsic_matrix;
-Ptr<aruco::DetectorParameters> detector_params;
-Ptr<cv::aruco::Dictionary> dictionary;
+cv::Ptr<aruco::DetectorParameters> detector_params;
+cv::Ptr<cv::aruco::Dictionary> dictionary;
 string marker_tf_prefix;
 int blur_window_size = 7;
 int image_fps = 30;
@@ -134,6 +134,8 @@ void callback_camera_info(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
 }
 
 void callback(const sensor_msgs::msg::Image::SharedPtr image_msg, const rclcpp::Node::SharedPtr& node) {
+    auto tstart = std::chrono::system_clock::now();
+
     if (++cnt % camera_subsampling != 0) 
         return;
 
@@ -147,7 +149,13 @@ void callback(const sensor_msgs::msg::Image::SharedPtr image_msg, const rclcpp::
     auto stamp = image_msg->header.stamp;
 
     auto image = cv_bridge::toCvShare(image_msg)->image;
+
+    // convert image into 3 channel cv matrix to display it
     cv::Mat display_image(image);
+    cv::cvtColor(display_image, display_image, cv::COLOR_BGRA2BGR);
+    // RCLCPP_INFO(rclcpp::get_logger(node_name), "image dim: %d x %d", image.rows, image.cols);
+    // RCLCPP_INFO(rclcpp::get_logger(node_name), "display_image dim: %d x %d", display_image.rows, display_image.cols);
+
 
     // Smooth the image to improve detection results
     if (enable_blur) {
@@ -178,7 +186,7 @@ void callback(const sensor_msgs::msg::Image::SharedPtr image_msg, const rclcpp::
         vector<Vec3d> rotation_vectors, translation_vectors;
         aruco::estimatePoseSingleMarkers(corners, marker_size, intrinsic_matrix, distortion_coefficients, rotation_vectors, translation_vectors);
         for (auto i = 0; i < rotation_vectors.size(); ++i) {
-            aruco::drawAxis(display_image, intrinsic_matrix, distortion_coefficients, rotation_vectors[i], translation_vectors[i], marker_size * 0.5f);
+            cv::drawFrameAxes(display_image, intrinsic_matrix, distortion_coefficients, rotation_vectors[i], translation_vectors[i], marker_size * 0.5f);
         }
 
         // Draw marker poses
@@ -186,14 +194,14 @@ void callback(const sensor_msgs::msg::Image::SharedPtr image_msg, const rclcpp::
 
         if (result_img_pub_.getNumSubscribers() > 0) {
             cv::putText(display_image, node_name + "   " + SSTR(image_width) + "x" + SSTR(image_height) + "@" + SSTR(image_fps) + "fps", 
-                        cv::Point(text_y, text_x), cv::FONT_HERSHEY_SIMPLEX, text_pt, CV_RGB(255, 0, 0), 2);
+                        cv::Point(text_y, text_x), cv::FONT_HERSHEY_SIMPLEX, text_pt, CV_RGB(255, 0, 0), 1.5);
 
             for (int i = 0; i < ids.size(); i++) {
                 double prec = getPrec(ids, i);
                 Vec3d distance_z_first = translation_vectors[i];
                 double distance_z = ROUND3(distance_z_first[2]);
                 cv::putText(display_image, "id: " + SSTR(ids[i]) + " z dis: " + SSTR(distance_z) + " m  ", 
-                            cv::Point(text_y, text_x * 2 + i * text_x), cv::FONT_HERSHEY_SIMPLEX, text_pt, CV_RGB(0, 255, 0), 2);
+                            cv::Point(text_y, text_x * 2 + i * text_x), cv::FONT_HERSHEY_SIMPLEX, text_pt, CV_RGB(0, 255, 0), 1.5);
             }
 
             std_msgs::msg::Header hdr;
@@ -217,27 +225,33 @@ void callback(const sensor_msgs::msg::Image::SharedPtr image_msg, const rclcpp::
 
         // Publish TFs for each of the markers
         geometry_msgs::msg::TransformStamped tf_msg;
-        if( publish_tf ) {
-            static std::shared_ptr<tf2_ros::TransformBroadcaster> br = nullptr;
-            if (!br) {
-                br = std::make_shared<tf2_ros::TransformBroadcaster>(node);
-            }
-            for (auto i = 0; i < rotation_vectors.size(); ++i) {
-                auto translation_vector = translation_vectors[i];
-                auto rotation_vector = rotation_vectors[i];
-                auto transform = create_transform(translation_vector, rotation_vector);
-                tf_msg.header.stamp = stamp;
-                tf_msg.header.frame_id = frame_id;
-                stringstream ss;
-                ss << marker_tf_prefix << ids[i];
-                tf_msg.child_frame_id = ss.str();
-                tf_msg.transform = transform;
+
+        static std::shared_ptr<tf2_ros::TransformBroadcaster> br = nullptr;
+        if (!br) {
+            br = std::make_shared<tf2_ros::TransformBroadcaster>(node);
+        }
+        for (auto i = 0; i < rotation_vectors.size(); ++i) {
+            auto translation_vector = translation_vectors[i];
+            auto rotation_vector = rotation_vectors[i];
+            auto transform = create_transform(translation_vector, rotation_vector);
+            tf_msg.header.stamp = stamp;
+            tf_msg.header.frame_id = frame_id;
+            stringstream ss;
+            ss << marker_tf_prefix << ids[i];
+            tf_msg.child_frame_id = ss.str();
+            tf_msg.transform = transform;
+            if( publish_tf ) {
                 br->sendTransform(tf_msg);
             }
         }
 
         tf_list_pub_->publish(tf_msg);
     }
+
+    auto tend = std::chrono::system_clock::now();
+    auto diff = tend - tstart;
+    // cout << "It took "<< std::chrono::duration_cast<std::chrono::duration<float>>(diff).count() <<" millisecond(s)."<< endl;
+
 }
 
 int main(int argc, char **argv) {
@@ -245,7 +259,7 @@ int main(int argc, char **argv) {
 
     auto node = rclcpp::Node::make_shared("aruco_detector_ocv");
 
-    map<string, aruco::PREDEFINED_DICTIONARY_NAME> dictionary_names = {
+    map<string, aruco::PredefinedDictionaryType> dictionary_names = {
         {"DICT_4X4_50", aruco::DICT_4X4_50},
         {"DICT_4X4_100", aruco::DICT_4X4_100},
         {"DICT_4X4_250", aruco::DICT_4X4_250},
@@ -317,8 +331,10 @@ int main(int argc, char **argv) {
     text_y = image_width / 64;
     text_x = (image_width / 48) * 3;
 
-    detector_params = aruco::DetectorParameters::create();
-    dictionary = aruco::getPredefinedDictionary(dictionary_names[dictionary_name]);
+    //detector_params = aruco::DetectorParameters::create();
+    //dictionary = aruco::getPredefinedDictionary(dictionary_names[dictionary_name]);
+    detector_params = cv::makePtr<aruco::DetectorParameters>(aruco::DetectorParameters());
+    dictionary = cv::makePtr<cv::aruco::Dictionary>(aruco::getPredefinedDictionary(dictionary_names[dictionary_name]));
 
     if (show_detections) {
         namedWindow("markers", cv::WINDOW_KEEPRATIO);
