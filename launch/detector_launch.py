@@ -7,15 +7,16 @@ from launch.substitutions import LaunchConfiguration
 def generate_launch_description():
     return LaunchDescription([
         # Declare launch arguments
-        DeclareLaunchArgument('node_name', default_value='drone_aruco_detector'),
+        DeclareLaunchArgument('node_name', default_value='aruco_detector'),
         DeclareLaunchArgument('image_width', default_value='640'),
         DeclareLaunchArgument('image_height', default_value='360'),
         DeclareLaunchArgument('image_fps', default_value='30'),
-        DeclareLaunchArgument('camera', default_value='/zed_front/zed_node/rgb_raw/image_raw_color'),
-        DeclareLaunchArgument('camera_info', default_value='/zed_front/zed_node/rgb_raw/camera_info'),
+        DeclareLaunchArgument('camera', default_value='/camera'),
+        DeclareLaunchArgument('camera_info', default_value='/camera_info'),
         DeclareLaunchArgument('camera_rate_subsampling', default_value='5'),
         DeclareLaunchArgument('topic_queue_size', default_value='1'),
-        DeclareLaunchArgument('tf_prefix', default_value=[LaunchConfiguration('node_name'), '/marker_id']),
+        # DeclareLaunchArgument('tf_prefix', default_value=[LaunchConfiguration('node_name'), '/marker_id']),
+        DeclareLaunchArgument('tf_prefix', default_value=''),
         DeclareLaunchArgument('show_detections', default_value='false'),
         DeclareLaunchArgument('marker_size', default_value='0.10'),
         DeclareLaunchArgument('dictionary_name', default_value='DICT_ARUCO_ORIGINAL'),
@@ -24,9 +25,9 @@ def generate_launch_description():
         DeclareLaunchArgument('min_prec_value', default_value='80'),
         DeclareLaunchArgument('enable_blur', default_value='false'),
         DeclareLaunchArgument('is_grey', default_value='false'),
-        DeclareLaunchArgument('min_id', default_value='100'),
+        DeclareLaunchArgument('min_id', default_value='1'),
         DeclareLaunchArgument('max_id', default_value='300'),
-        DeclareLaunchArgument('publish_tf', default_value='false'),
+        DeclareLaunchArgument('publish_tf', default_value='true'),
 
         # Node definition
         Node(

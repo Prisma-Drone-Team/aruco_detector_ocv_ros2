@@ -4,6 +4,7 @@
 #include <vector> // used in hashmap
 #include <numeric> // used for summing a vector
 #include <chrono>
+#include <sstream>
 
 // ROS 2
 #include "rclcpp/rclcpp.hpp"
@@ -14,6 +15,9 @@
 #include "std_msgs/msg/int32_multi_array.hpp"
 #include "image_geometry/pinhole_camera_model.h"
 #include "tf2_ros/transform_broadcaster.h"
+#include "tf2_ros/transform_listener.h"
+#include "tf2_ros/buffer.h"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "tf2/LinearMath/Vector3.h"
 #include "tf2/LinearMath/Quaternion.h"
 #include "tf2/LinearMath/Transform.h"
@@ -68,8 +72,12 @@ int _min_id =0;
 int _max_id = 10000;
 string node_name;
 bool publish_tf = true;
+string target_frame = "map";
+std::shared_ptr<tf2_ros::Buffer> tf_buffer;
+std::shared_ptr<tf2_ros::TransformListener> tf_listener;
 
 void int_handler(int x) {
+    (void)x; // Silenzia il warning del parametro non utilizzato
     // Disconnect and exit gracefully
     if (show_detections) {
         cv::destroyAllWindows();
@@ -86,7 +94,7 @@ geometry_msgs::msg::Vector3 cv_vector3d_to_geometry_vector3(const Vec3d &vec) {
     return vector;
 }
 
-double getPrec(std::vector<int> ids, int i){
+double getPrec(std::vector<int> ids, size_t i){
     vector<int> current_vector(num_detected);
    current_vector = ids_hashmap[ids[i]];
        int num_detections = std::accumulate(current_vector.begin(), current_vector.end(), 0);
@@ -169,7 +177,7 @@ void callback(const sensor_msgs::msg::Image::SharedPtr image_msg, const rclcpp::
     aruco::detectMarkers(image, dictionary, corners, ids_not_tresholded, detector_params, rejected);
     std_msgs::msg::Int32MultiArray ar_msg;
 
-    for (int i = 0; i < ids_not_tresholded.size(); i++) {
+    for (size_t i = 0; i < ids_not_tresholded.size(); i++) {
         if (ids_not_tresholded[i] >= _min_id && ids_not_tresholded[i] <= _max_id) {
             ar_msg.data.push_back(ids_not_tresholded[i]);
             ids.push_back(ids_not_tresholded[i]);
@@ -185,7 +193,7 @@ void callback(const sensor_msgs::msg::Image::SharedPtr image_msg, const rclcpp::
         // Compute poses of markers
         vector<Vec3d> rotation_vectors, translation_vectors;
         aruco::estimatePoseSingleMarkers(corners, marker_size, intrinsic_matrix, distortion_coefficients, rotation_vectors, translation_vectors);
-        for (auto i = 0; i < rotation_vectors.size(); ++i) {
+        for (size_t i = 0; i < rotation_vectors.size(); ++i) {
             cv::drawFrameAxes(display_image, intrinsic_matrix, distortion_coefficients, rotation_vectors[i], translation_vectors[i], marker_size * 0.5f);
         }
 
@@ -196,8 +204,8 @@ void callback(const sensor_msgs::msg::Image::SharedPtr image_msg, const rclcpp::
             cv::putText(display_image, node_name + "   " + SSTR(image_width) + "x" + SSTR(image_height) + "@" + SSTR(image_fps) + "fps", 
                         cv::Point(text_y, text_x), cv::FONT_HERSHEY_SIMPLEX, text_pt, CV_RGB(255, 0, 0), 1.5);
 
-            for (int i = 0; i < ids.size(); i++) {
-                double prec = getPrec(ids, i);
+            for (size_t i = 0; i < ids.size(); i++) {
+                // double prec = getPrec(ids, i); // Rimosso variabile non utilizzata
                 Vec3d distance_z_first = translation_vectors[i];
                 double distance_z = ROUND3(distance_z_first[2]);
                 cv::putText(display_image, "id: " + SSTR(ids[i]) + " z dis: " + SSTR(distance_z) + " m  ", 
@@ -230,22 +238,96 @@ void callback(const sensor_msgs::msg::Image::SharedPtr image_msg, const rclcpp::
         if (!br) {
             br = std::make_shared<tf2_ros::TransformBroadcaster>(node);
         }
-        for (auto i = 0; i < rotation_vectors.size(); ++i) {
+        
+        for (size_t i = 0; i < rotation_vectors.size(); ++i) {
             auto translation_vector = translation_vectors[i];
             auto rotation_vector = rotation_vectors[i];
             auto transform = create_transform(translation_vector, rotation_vector);
-            tf_msg.header.stamp = stamp;
-            tf_msg.header.frame_id = frame_id;
-            stringstream ss;
-            ss << marker_tf_prefix << ids[i];
-            tf_msg.child_frame_id = ss.str();
-            tf_msg.transform = transform;
-            if( publish_tf ) {
-                br->sendTransform(tf_msg);
+            
+            // Create marker pose in camera frame
+            geometry_msgs::msg::PoseStamped marker_pose_camera;
+            marker_pose_camera.header.stamp = stamp;
+            marker_pose_camera.header.frame_id = frame_id;
+            marker_pose_camera.pose.position.x = transform.translation.x;
+            marker_pose_camera.pose.position.y = transform.translation.y;
+            marker_pose_camera.pose.position.z = transform.translation.z;
+            marker_pose_camera.pose.orientation = transform.rotation;
+            
+            try {
+                // Get the transform from camera frame to map frame (use latest available)
+                geometry_msgs::msg::TransformStamped camera_to_map_transform;
+                camera_to_map_transform = tf_buffer->lookupTransform(target_frame, frame_id, tf2::TimePointZero, tf2::durationFromSec(1.0));
+                
+                // Transform the complete pose (position + orientation) manually
+                geometry_msgs::msg::PoseStamped marker_pose_map;
+                marker_pose_map.header.stamp = stamp;
+                marker_pose_map.header.frame_id = target_frame;
+                
+                // Transform position
+                tf2::Vector3 marker_pos(marker_pose_camera.pose.position.x, 
+                                       marker_pose_camera.pose.position.y, 
+                                       marker_pose_camera.pose.position.z);
+                tf2::Transform camera_to_map_tf;
+                tf2::fromMsg(camera_to_map_transform.transform, camera_to_map_tf);
+                tf2::Vector3 transformed_pos = camera_to_map_tf * marker_pos;
+                
+                marker_pose_map.pose.position.x = transformed_pos.x();
+                marker_pose_map.pose.position.y = transformed_pos.y();
+                marker_pose_map.pose.position.z = transformed_pos.z();
+                
+                // Transform orientation
+                tf2::Quaternion marker_orient, camera_to_map_orient, transformed_orient;
+                tf2::fromMsg(marker_pose_camera.pose.orientation, marker_orient);
+                tf2::fromMsg(camera_to_map_transform.transform.rotation, camera_to_map_orient);
+                transformed_orient = camera_to_map_orient * marker_orient;
+                
+                marker_pose_map.pose.orientation = tf2::toMsg(transformed_orient);
+                
+                // Create TF message with map as parent frame
+                tf_msg.header.stamp = stamp;
+                tf_msg.header.frame_id = target_frame;  // Now publishing relative to map
+                stringstream ss;
+                ss << marker_tf_prefix << ids[i];
+                tf_msg.child_frame_id = ss.str();
+                // Convert Point to Vector3 manually
+                tf_msg.transform.translation.x = marker_pose_map.pose.position.x;
+                tf_msg.transform.translation.y = marker_pose_map.pose.position.y;
+                tf_msg.transform.translation.z = marker_pose_map.pose.position.z;
+                tf_msg.transform.rotation = marker_pose_map.pose.orientation;
+                
+                if( publish_tf ) {
+                    br->sendTransform(tf_msg);
+                }
+                
+                // Pubblica anche sulla topic per ogni marker
+                tf_list_pub_->publish(tf_msg);
+                
+                RCLCPP_INFO_THROTTLE(rclcpp::get_logger(node_name), *node->get_clock(), 1000,
+                                    "Marker %d: camera[%.2f,%.2f,%.2f] -> map[%.2f,%.2f,%.2f]", 
+                                    ids[i], 
+                                    marker_pose_camera.pose.position.x, marker_pose_camera.pose.position.y, marker_pose_camera.pose.position.z,
+                                    marker_pose_map.pose.position.x, marker_pose_map.pose.position.y, marker_pose_map.pose.position.z);
+                            
+            } catch (tf2::TransformException &ex) {
+                RCLCPP_WARN_THROTTLE(rclcpp::get_logger(node_name), *node->get_clock(), 1000, 
+                                    "TF2 Error for marker %d (%s->%s): %s. Publishing in camera frame.", 
+                                    ids[i], frame_id.c_str(), target_frame.c_str(), ex.what());
+                // Fallback: publish in camera frame if transformation fails
+                tf_msg.header.stamp = stamp;
+                tf_msg.header.frame_id = frame_id;
+                stringstream ss;
+                ss << marker_tf_prefix << ids[i];
+                tf_msg.child_frame_id = ss.str();
+                tf_msg.transform = transform;
+                
+                if( publish_tf ) {
+                    br->sendTransform(tf_msg);
+                }
+                
+                // Pubblica anche sulla topic per ogni marker (fallback)
+                tf_list_pub_->publish(tf_msg);
             }
         }
-
-        tf_list_pub_->publish(tf_msg);
     }
 
     auto tend = std::chrono::system_clock::now();
@@ -259,24 +341,29 @@ int main(int argc, char **argv) {
 
     auto node = rclcpp::Node::make_shared("aruco_detector_ocv");
 
-    map<string, aruco::PredefinedDictionaryType> dictionary_names = {
-        {"DICT_4X4_50", aruco::DICT_4X4_50},
-        {"DICT_4X4_100", aruco::DICT_4X4_100},
-        {"DICT_4X4_250", aruco::DICT_4X4_250},
-        {"DICT_4X4_1000", aruco::DICT_4X4_1000},
-        {"DICT_5X5_50", aruco::DICT_5X5_50},
-        {"DICT_5X5_100", aruco::DICT_5X5_100},
-        {"DICT_5X5_250", aruco::DICT_5X5_250},
-        {"DICT_5X5_1000", aruco::DICT_5X5_1000},
-        {"DICT_6X6_50", aruco::DICT_6X6_50},
-        {"DICT_6X6_100", aruco::DICT_6X6_100},
-        {"DICT_6X6_250", aruco::DICT_6X6_250},
-        {"DICT_6X6_1000", aruco::DICT_6X6_1000},
-        {"DICT_7X7_50", aruco::DICT_7X7_50},
-        {"DICT_7X7_100", aruco::DICT_7X7_100},
-        {"DICT_7X7_250", aruco::DICT_7X7_250},
-        {"DICT_7X7_1000", aruco::DICT_7X7_1000},
-        {"DICT_ARUCO_ORIGINAL", aruco::DICT_ARUCO_ORIGINAL}
+    // CORREZIONE PRINCIPALE: usa int invece di PredefinedDictionaryType
+    std::map<std::string, int> dictionary_names = {
+        {"DICT_4X4_50", cv::aruco::DICT_4X4_50},
+        {"DICT_4X4_100", cv::aruco::DICT_4X4_100},
+        {"DICT_4X4_250", cv::aruco::DICT_4X4_250},
+        {"DICT_4X4_1000", cv::aruco::DICT_4X4_1000},
+        {"DICT_5X5_50", cv::aruco::DICT_5X5_50},
+        {"DICT_5X5_100", cv::aruco::DICT_5X5_100},
+        {"DICT_5X5_250", cv::aruco::DICT_5X5_250},
+        {"DICT_5X5_1000", cv::aruco::DICT_5X5_1000},
+        {"DICT_6X6_50", cv::aruco::DICT_6X6_50},
+        {"DICT_6X6_100", cv::aruco::DICT_6X6_100},
+        {"DICT_6X6_250", cv::aruco::DICT_6X6_250},
+        {"DICT_6X6_1000", cv::aruco::DICT_6X6_1000},
+        {"DICT_7X7_50", cv::aruco::DICT_7X7_50},
+        {"DICT_7X7_100", cv::aruco::DICT_7X7_100},
+        {"DICT_7X7_250", cv::aruco::DICT_7X7_250},
+        {"DICT_7X7_1000", cv::aruco::DICT_7X7_1000},
+        {"DICT_ARUCO_ORIGINAL", cv::aruco::DICT_ARUCO_ORIGINAL},
+        {"DICT_APRILTAG_16h5", cv::aruco::DICT_APRILTAG_16h5},
+        {"DICT_APRILTAG_25h9", cv::aruco::DICT_APRILTAG_25h9},
+        {"DICT_APRILTAG_36h10", cv::aruco::DICT_APRILTAG_36h10},
+        {"DICT_APRILTAG_36h11", cv::aruco::DICT_APRILTAG_36h11}
     };
 
     signal(SIGINT, int_handler);
@@ -303,6 +390,7 @@ int main(int argc, char **argv) {
     node->declare_parameter("max_id", 300);
     node->declare_parameter("dictionary_name", "DICT_ARUCO_ORIGINAL");
     node->declare_parameter("publish_tf", true);
+    node->declare_parameter("target_frame", "map");
 
     // Get parameters
     node->get_parameter("camera", rgb_topic);
@@ -325,16 +413,27 @@ int main(int argc, char **argv) {
     node->get_parameter("max_id", _max_id);
     node->get_parameter("dictionary_name", dictionary_name);
     node->get_parameter("publish_tf", publish_tf);
+    node->get_parameter("target_frame", target_frame);
+    
+    // Initialize TF2 buffer and listener
+    tf_buffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
+    tf_listener = std::make_shared<tf2_ros::TransformListener>(*tf_buffer);
 
     // Initialize ARUCO detector parameters
     text_pt = float(image_width * image_height) / 307200.0 * 0.7;
     text_y = image_width / 64;
     text_x = (image_width / 48) * 3;
 
-    //detector_params = aruco::DetectorParameters::create();
-    //dictionary = aruco::getPredefinedDictionary(dictionary_names[dictionary_name]);
-    detector_params = cv::makePtr<aruco::DetectorParameters>(aruco::DetectorParameters());
-    dictionary = cv::makePtr<cv::aruco::Dictionary>(aruco::getPredefinedDictionary(dictionary_names[dictionary_name]));
+    // CORREZIONE: Inizializza detector_params e dictionary
+    detector_params = cv::aruco::DetectorParameters::create();
+    
+    // Verifica che il dizionario richiesto esista
+    if (dictionary_names.find(dictionary_name) == dictionary_names.end()) {
+        RCLCPP_ERROR(rclcpp::get_logger(node_name), "Dictionary '%s' not found. Using DICT_ARUCO_ORIGINAL instead.", dictionary_name.c_str());
+        dictionary_name = "DICT_ARUCO_ORIGINAL";
+    }
+    
+    dictionary = cv::aruco::getPredefinedDictionary(dictionary_names[dictionary_name]);
 
     if (show_detections) {
         namedWindow("markers", cv::WINDOW_KEEPRATIO);
